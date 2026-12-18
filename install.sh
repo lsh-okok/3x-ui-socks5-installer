@@ -28,7 +28,66 @@ except ValueError:
 PY
 }
 
+# sudo/su can drop SSH_CONNECTION. Match only the current session's sshd
+# ancestry. Do not guess from the first login or the only remote user.
+recover_ssh() {
+  python3 - <<'PY'
+import os, re, subprocess, sys
+from pathlib import Path
+
+def ssh_ancestors():
+    pid = os.getppid()
+    seen = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        status = Path("/proc", str(pid), "status").read_text(errors="replace")
+        fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+        if fields["Name"].strip() in ("sshd", "sshd-session", "sshd-auth"):
+            yield str(pid)
+        pid = int(fields["PPid"])
+
+def endpoint(token):
+    host, port = token.rsplit(":", 1)
+    return host.strip("[]"), port
+
+def select_connection(pids, lines):
+    matches = set()
+    for line in lines:
+        if not pids.intersection(re.findall(r'\bpid=(\d+)\b', line)):
+            continue
+        # ss may omit the state column when filtering by a single state.
+        columns = line.split("users:", 1)[0].split()
+        local, remote = columns[-2:]
+        server, port = endpoint(local)
+        client, sport = endpoint(remote)
+        matches.add((client, sport, server, port))
+    if len(matches) != 1:
+        sys.exit(1)
+    return matches.pop()
+
+try:
+    pids = set(ssh_ancestors())
+    if not pids:
+        sys.exit(1)
+    lines = subprocess.check_output(
+        ["ss", "-Hntp", "state", "established"], text=True, timeout=5,
+        stderr=subprocess.DEVNULL, errors="replace").splitlines()
+    print(*select_connection(pids, lines))
+except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+    sys.exit(1)
+PY
+}
+
 resolve_network() {
+  local recovered
+  if [[ -z ${SSH_CONNECTION:-}${SSH_CLIENT:-} && ( -z ${ALLOWED_SOURCE_CIDR:-} || -z ${SSH_PORT:-} ) ]]; then
+    if recovered=$(recover_ssh); then
+      SSH_CONNECTION=$recovered
+      printf 'Recovered SSH connection from this session.\n' >&2
+    else
+      die 'Cannot identify this SSH session. Run from the original SSH shell with sudo env SSH_CONNECTION="$SSH_CONNECTION" and your options. For a console, set ALLOWED_SOURCE_CIDR and SSH_PORT.'
+    fi
+  fi
   local peer sport local_addr ssh_port extra detected
   read -r peer sport local_addr ssh_port extra <<<"${SSH_CONNECTION:-}"
   if [[ -z $peer ]]; then
@@ -64,20 +123,22 @@ main() {
   SOCKS_USER=${SOCKS_USER:-proxyuser}
   SOCKS_PORT=${SOCKS_PORT:-10808}
   valid_port "$SOCKS_PORT" || die "Invalid SOCKS_PORT."
-  [[ -n ${SSH_CONNECTION:-}${SSH_CLIENT:-}${ALLOWED_SOURCE_CIDR:-} ]] ||
-    die "Use a direct IPv4 SSH session or set ALLOWED_SOURCE_CIDR and SSH_PORT."
+  export -n SOCKS_PASS
+  command -v apt-get >/dev/null || die "Debian/Ubuntu required."
+  export DEBIAN_FRONTEND=noninteractive
+  if ! command -v python3 >/dev/null || ! command -v ss >/dev/null || ! command -v curl >/dev/null; then
+    apt-get update
+    apt-get install -y python3 curl iproute2 ca-certificates
+  fi
+  resolve_network
   if [[ -z ${SOCKS_PASS:-} ]]; then
     IFS= read -rs -p 'SOCKS5 password: ' SOCKS_PASS </dev/tty || die "Supply SOCKS_PASS or use a terminal."
     printf '\n'
   fi
-  export -n SOCKS_PASS
   [[ $SOCKS_PASS != *$'\n'* && $SOCKS_PASS != *$'\r'* ]] || die "Use a single-line password."
   (( ${#SOCKS_PASS} >= 1 && ${#SOCKS_PASS} <= 255 && ${#SOCKS_USER} <= 255 )) || die "Invalid credential length."
-  command -v apt-get >/dev/null || die "Debian/Ubuntu required."
-  export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  apt-get install -y python3 curl jq ufw iproute2 ca-certificates
-  resolve_network
+  apt-get install -y jq ufw ca-certificates
   local listeners status
   listeners=$(ss -H -lntu "sport = :$SOCKS_PORT")
   [[ -z $listeners ]] || die "Proxy port already in use. No firewall change made."
