@@ -16,6 +16,16 @@ curl -fsSL https://raw.githubusercontent.com/lsh-okok/3x-ui-socks5-installer/mai
 SOCKS_USER=myproxy SOCKS_PORT=10888 bash /root/3x-ui-socks5.sh
 ```
 
+## 通过 sudo 或 su 切换到 root 后报错
+
+如果 SSH 变量丢失，脚本会根据当前进程的 SSH 父进程和 `ss` 的连接记录尝试恢复。找不到唯一匹配时停止，避免选中其他会话。若已下载脚本，可回到最初通过 SSH 登录的普通用户终端，显式传入连接信息（账号和端口可改）。
+
+```bash
+test -n "$SSH_CONNECTION" && sudo env SSH_CONNECTION="$SSH_CONNECTION" SOCKS_USER=myproxy SOCKS_PORT=10808 bash /root/3x-ui-socks5.sh
+```
+
+如果是云网页控制台、SSM 或跳板机，建议用自己的电脑直接通过 IPv4 SSH 登录。也可在 root 终端显式设置 `ALLOWED_SOURCE_CIDR` 和 `SSH_PORT`。请使用实际运行代理客户端的网络出口地址，以及服务器上 sshd 的实际监听端口。不要将 VPS 的内网地址或出口地址填入客户端白名单。
+
 ## 地址识别
 
 - **客户端** 从 `SSH_CONNECTION` 读取对端公网 IPv4，缺失时尝试 `SSH_CLIENT`，只放行这个地址的 `/32`。SSH 经跳板机、VPN 或浏览器控制台转发时，识别到的可能是中转地址。换网络后白名单不会自动跟随。
