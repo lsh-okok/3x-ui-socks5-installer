@@ -1,106 +1,133 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+export LC_ALL=C
 
-# One-command 3x-ui SOCKS5 installer.
-# Usage:
-#   SOCKS_PASS='strong-password' \
-#   ALLOWED_SOURCE_CIDR='203.0.113.10/32' \
-#   bash install.sh
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
 
-SOCKS_USER="${SOCKS_USER:-proxyuser}"
-SOCKS_PASS="${SOCKS_PASS:-}"
-SOCKS_PORT="${SOCKS_PORT:-10808}"
-ALLOWED_SOURCE_CIDR="${ALLOWED_SOURCE_CIDR:-}"
+# Accept IPv4 only: the inbound listens on 0.0.0.0. Never infer a network prefix.
+ipv4() {
+  python3 - "$1" "$2" <<'PY'
+import ipaddress as ip, sys
+mode, value = sys.argv[1:]
+try:
+    if mode == "cidr":
+        net = ip.IPv4Network(value, strict=True)
+        if not net.prefixlen or net.network_address.is_multicast or net.network_address.is_unspecified:
+            raise ValueError
+        print(net)
+    else:
+        addr = ip.ip_address(value)
+        if addr.version == 6:
+            addr = addr.ipv4_mapped
+        if not addr or not addr.is_global or addr.is_multicast or addr.is_reserved:
+            raise ValueError
+        print(addr)
+except ValueError:
+    sys.exit(1)
+PY
+}
 
-log() { printf '\n[%s] %s\n' "$(date '+%F %T')" "$*"; }
-die() { echo "ERROR: $*" >&2; exit 1; }
+resolve_network() {
+  local peer sport local_addr ssh_port extra detected
+  read -r peer sport local_addr ssh_port extra <<<"${SSH_CONNECTION:-}"
+  if [[ -z $peer ]]; then
+    read -r peer sport ssh_port extra <<<"${SSH_CLIENT:-}"
+  fi
+  if [[ -n ${ALLOWED_SOURCE_CIDR:-} ]]; then
+    ALLOWED_SOURCE_CIDR=$(ipv4 cidr "$ALLOWED_SOURCE_CIDR") || die "Invalid IPv4 CIDR. /0 is not allowed."
+  else
+    [[ -n $peer && -z $extra ]] && valid_port "$sport" && valid_port "$ssh_port" ||
+      die "No usable SSH session. Set ALLOWED_SOURCE_CIDR and SSH_PORT explicitly."
+    detected=$(ipv4 public "$peer") ||
+      die "SSH peer is not a public IPv4. Use ssh -4 or set ALLOWED_SOURCE_CIDR to the client's IPv4/32."
+    ALLOWED_SOURCE_CIDR="$detected/32"
+  fi
+  SSH_PORT=${SSH_PORT:-$ssh_port}
+  valid_port "$SSH_PORT" || die "Set SSH_PORT to the actual SSH listening port."
+  [[ $SSH_PORT != "$SOCKS_PORT" ]] || die "Proxy and SSH ports must differ."
+  if [[ -n ${SERVER_IP:-} ]]; then
+    SERVER_IP=$(ipv4 public "$SERVER_IP") || die "SERVER_IP must be a public IPv4."
+  elif detected=$(ipv4 public "$local_addr"); then
+    SERVER_IP=$detected
+  else
+    detected=$(curl -q -4fsS --noproxy '*' --connect-timeout 4 --max-time 8 https://api.ipify.org) ||
+      die "Public IPv4 lookup failed. Set SERVER_IP explicitly."
+    SERVER_IP=$(ipv4 public "$detected") || die "Cannot detect VPS IPv4. Set SERVER_IP explicitly."
+    printf 'Using outbound IPv4. Verify inbound mapping if the VPS uses NAT.\n' >&2
+  fi
+  printf 'VPS %s | allowed client %s | SSH port %s\n' "$SERVER_IP" "$ALLOWED_SOURCE_CIDR" "$SSH_PORT"
+}
 
-[[ $EUID -eq 0 ]] || die "Run as root."
-[[ -n "$SOCKS_PASS" ]] || die "Set SOCKS_PASS to a strong password."
-[[ -n "$ALLOWED_SOURCE_CIDR" ]] || die "Set ALLOWED_SOURCE_CIDR, for example 203.0.113.10/32."
-[[ "$SOCKS_PORT" =~ ^[0-9]+$ ]] || die "SOCKS_PORT must be numeric."
-(( SOCKS_PORT >= 1 && SOCKS_PORT <= 65535 )) || die "SOCKS_PORT must be between 1 and 65535."
+main() {
+  [[ $EUID -eq 0 ]] || die "Run as root."
+  SOCKS_USER=${SOCKS_USER:-proxyuser}
+  SOCKS_PORT=${SOCKS_PORT:-10808}
+  valid_port "$SOCKS_PORT" || die "Invalid SOCKS_PORT."
+  [[ -n ${SSH_CONNECTION:-}${SSH_CLIENT:-}${ALLOWED_SOURCE_CIDR:-} ]] ||
+    die "Use a direct IPv4 SSH session or set ALLOWED_SOURCE_CIDR and SSH_PORT."
+  if [[ -z ${SOCKS_PASS:-} ]]; then
+    IFS= read -rs -p 'SOCKS5 password: ' SOCKS_PASS </dev/tty || die "Supply SOCKS_PASS or use a terminal."
+    printf '\n'
+  fi
+  export -n SOCKS_PASS
+  [[ $SOCKS_PASS != *$'\n'* && $SOCKS_PASS != *$'\r'* ]] || die "Use a single-line password."
+  (( ${#SOCKS_PASS} >= 1 && ${#SOCKS_PASS} <= 255 && ${#SOCKS_USER} <= 255 )) || die "Invalid credential length."
+  command -v apt-get >/dev/null || die "Debian/Ubuntu required."
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y python3 curl jq ufw iproute2 ca-certificates
+  resolve_network
+  local listeners status
+  listeners=$(ss -H -lntu "sport = :$SOCKS_PORT")
+  [[ -z $listeners ]] || die "Proxy port already in use. No firewall change made."
+  status=$(ufw status)
+  case "$status" in
+    "Status: inactive"*) ufw allow "$SSH_PORT/tcp" ;;
+    "Status: active"*) ;;
+    *) die "Cannot determine UFW status." ;;
+  esac
+  # Put the specific exception ahead of a catch-all deny, even on an existing firewall.
+  ufw prepend deny in to any port "$SOCKS_PORT"
+  ufw prepend allow in from "$ALLOWED_SOURCE_CIDR" to any port "$SOCKS_PORT"
+  if [[ $status == "Status: inactive"* ]]; then ufw --force enable; fi
+  ufw status | grep -q '^Status: active' || die "UFW is not active."
 
-if ! command -v apt-get >/dev/null 2>&1; then
-  die "This installer currently supports Debian/Ubuntu systems with apt-get."
-fi
+  local result=/etc/x-ui/install-result.env
+  if [[ ! -f $result ]]; then
+    [[ ! -e /usr/local/x-ui/x-ui && ! -e /etc/x-ui/x-ui.db ]] || die "Existing 3x-ui lacks install-result.env. Refusing to reinstall."
+    installer=$(mktemp)
+    trap 'rm -f -- "$installer"' EXIT
+    curl -q -fsSL --retry 2 -o "$installer" https://raw.githubusercontent.com/MHSanaei/3x-ui/main/install.sh
+    XUI_NONINTERACTIVE=1 XUI_SERVER_IP="$SERVER_IP" bash "$installer" </dev/null
+  fi
+  [[ -s $result ]] || die "Missing install-result.env."
+  # shellcheck disable=SC1090
+  source "$result"
+  [[ -n ${XUI_API_TOKEN:-} && -n ${XUI_ACCESS_URL:-} ]] || die "Missing panel URL or token in install-result.env."
+  local base=${XUI_ACCESS_URL%/} payload response ready=0
+  [[ $base == http://* || $base == https://* ]] || die "Invalid panel URL."
+  # Keep credentials on loopback. Retain the panel Host header and TLS name.
+  local -a api=(curl -q -fsS --noproxy '*' --connect-to '::127.0.0.1:' --connect-timeout 3 --max-time 15
+    -H @- -H 'Content-Type: application/json')
+  for _ in {1..15}; do
+    if response=$("${api[@]}" "$base/panel/api/inbounds/list" <<<"Authorization: Bearer $XUI_API_TOKEN" 2>/dev/null) &&
+       jq -e '.success == true' >/dev/null <<<"$response"; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  (( ready )) || die "Local panel API unavailable. Check x-ui status, URL and API token."
+  payload=$(jq -Rn --arg user "$SOCKS_USER" --argjson port "$SOCKS_PORT" '
+    {remark:"fixed-socks5",enable:true,listen:"0.0.0.0",port:$port,protocol:"mixed",
+     settings:{auth:"password",accounts:[{user:$user,pass:input}],udp:true},
+     streamSettings:{},sniffing:{enabled:false},expiryTime:0,total:0}' <<<"$SOCKS_PASS")
+  response=$("${api[@]}" --data-binary @/dev/fd/3 "$base/panel/api/inbounds/add" \
+    3<<<"$payload" <<<"Authorization: Bearer $XUI_API_TOKEN") || die "Failed to call 3x-ui."
+  jq -e '.success == true' >/dev/null <<<"$response" || die "3x-ui rejected the inbound. Check the panel."
+  printf '\n3x-ui accepted the SOCKS5 inbound\nServer     %s\nPort       %s\nUsername   %s\nPassword   %s\nAllowed    %s\n' \
+    "$SERVER_IP" "$SOCKS_PORT" "$SOCKS_USER" "$SOCKS_PASS" "$ALLOWED_SOURCE_CIDR"
+}
 
-log "Installing prerequisites"
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y curl jq ufw
-
-if [[ ! -f /etc/x-ui/install-result.env ]]; then
-  log "Installing 3x-ui using the official installer"
-  export XUI_NONINTERACTIVE=1
-  bash <(curl -fsSL https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh)
-fi
-
-[[ -f /etc/x-ui/install-result.env ]] || die "3x-ui credentials file was not created."
-# shellcheck disable=SC1091
-source /etc/x-ui/install-result.env
-
-BASE_URL="${XUI_ACCESS_URL:-}"
-API_TOKEN="${XUI_API_TOKEN:-}"
-[[ -n "$BASE_URL" ]] || die "XUI_ACCESS_URL is missing from /etc/x-ui/install-result.env."
-[[ -n "$API_TOKEN" ]] || die "XUI_API_TOKEN is missing. Create an API token in 3x-ui Settings > Security."
-BASE_URL="${BASE_URL%/}"
-
-PAYLOAD="$({
-  jq -n \
-    --arg user "$SOCKS_USER" \
-    --arg pass "$SOCKS_PASS" \
-    --arg remark "fixed-socks5" \
-    --argjson port "$SOCKS_PORT" \
-    '{
-      remark: $remark,
-      enable: true,
-      listen: "0.0.0.0",
-      port: $port,
-      protocol: "mixed",
-      settings: {
-        auth: "password",
-        accounts: [{user: $user, pass: $pass}],
-        udp: true
-      },
-      sniffing: {enabled: false},
-      expiryTime: 0,
-      total: 0
-    }'
-})"
-
-log "Creating the SOCKS5 inbound"
-RESPONSE="$({
-  curl -fsS \
-    --connect-timeout 15 \
-    -X POST "${BASE_URL}/panel/api/inbounds/add" \
-    -H "Authorization: Bearer ${API_TOKEN}" \
-    -H "Content-Type: application/json" \
-    --data "$PAYLOAD"
-})" || die "3x-ui API request failed. Check the panel URL and API token."
-
-if [[ "$(jq -r '.success // false' <<<"$RESPONSE")" != "true" ]]; then
-  echo "$RESPONSE" >&2
-  die "3x-ui rejected the inbound configuration."
-fi
-
-log "Restricting the proxy with UFW"
-ufw allow OpenSSH >/dev/null
-ufw allow from "$ALLOWED_SOURCE_CIDR" to any port "$SOCKS_PORT" proto tcp >/dev/null
-ufw allow from "$ALLOWED_SOURCE_CIDR" to any port "$SOCKS_PORT" proto udp >/dev/null
-ufw --force enable >/dev/null
-
-SERVER_IP="${SERVER_IP:-$(hostname -I | awk '{print $1}')}"
-cat <<SUMMARY
-
-========== 3x-ui SOCKS5 ready ==========
-Server     ${SERVER_IP}
-Port       ${SOCKS_PORT}
-Username   ${SOCKS_USER}
-Password   ${SOCKS_PASS}
-Allowed    ${ALLOWED_SOURCE_CIDR}
-
-Test from an allowed client:
-curl --socks5-hostname ${SOCKS_USER}:${SOCKS_PASS}@${SERVER_IP}:${SOCKS_PORT} https://ifconfig.me
-=========================================
-SUMMARY
+main "$@"
